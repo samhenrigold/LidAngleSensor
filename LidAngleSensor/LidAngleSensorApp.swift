@@ -11,12 +11,14 @@ import SwiftUI
 struct LidAngleSensorApp: App {
     @State private var sensor = LidAngleSensor()
     @State private var audioController = AudioController()
+    @State private var midiController = MIDIController()
     
     var body: some Scene {
         Window("Lid Angle Sensor", id: "main") {
             ContentView()
                 .environment(\.lidAngleSensor, sensor)
                 .environment(\.audioController, audioController)
+                .environment(\.midiController, midiController)
                 .onAppear {
                     NSWindow.allowsAutomaticWindowTabbing = false
                 }
@@ -34,6 +36,7 @@ struct LidAngleSensorApp: App {
             MenuBarView()
                 .environment(\.lidAngleSensor, sensor)
                 .environment(\.audioController, audioController)
+                .environment(\.midiController, midiController)
         } label: {
             Image(systemName: "angle")
             

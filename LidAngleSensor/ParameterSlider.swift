@@ -28,3 +28,30 @@ struct ParameterSlider: View {
         return unit.isEmpty ? number : "\(number) \(unit)"
     }
 }
+
+struct IntParameterSlider: View {
+    let label: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    var unit = ""
+    
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Slider(
+                    value: Binding(
+                        get: { Double(value) },
+                        set: { value = Int(round($0)) }
+                    ),
+                    in: Double(range.lowerBound)...Double(range.upperBound),
+                    step: 1.0
+                )
+                Stepper("", value: $value, in: range)
+                    .labelsHidden()
+            }
+        } label: {
+            Text(label)
+            Text(unit.isEmpty ? "\(value)" : "\(value) \(unit)")
+        }
+    }
+}
