@@ -12,6 +12,46 @@ extension EnvironmentValues {
     @Entry var lidAngleSensor: LidAngleSensor = .init()
 }
 
+enum RefreshRate: String, CaseIterable {
+    case automatic = "Automatic"
+    case low = "2 Hz"
+    case medium = "10 Hz"
+    case high = "30 Hz"
+
+    func hertz(audio: Bool, active: Bool) -> Int {
+        if audio { return 30 }
+        switch self {
+        case .automatic: return active ? 30 : 2
+        case .low: return 2
+        case .medium: return 10
+        case .high: return 30
+        }
+    }
+}
+
+// Track motion separately from timer and device ownership.
+private struct Activity {
+    private var anchor: Double?
+    private var lastChange: TimeInterval = 0
+    private var activeUntil: TimeInterval = 0
+
+    mutating func update(_ angle: Double, previous: Double, at now: TimeInterval) -> Bool {
+        if anchor == nil { lastChange = now }
+        let center = anchor ?? angle
+        let distance = abs(angle - center)
+        if anchor == nil || distance >= 2 {
+            // Center a three-value band so jitter cannot keep it awake.
+            anchor = distance == 2 ? (center + angle) / 2 : angle
+            activeUntil = now + 5
+        } else if angle != previous && now - lastChange >= 5 {
+            activeUntil = now + 1
+        }
+        if angle != previous { lastChange = now }
+        if now - lastChange >= 5 { anchor = angle }
+        return now < activeUntil
+    }
+}
+
 // MARK: - Sensor
 
 @Observable
@@ -51,6 +91,34 @@ final class LidAngleSensor {
     @ObservationIgnored nonisolated(unsafe) private var isDeviceOpen = false
     @ObservationIgnored nonisolated(unsafe) private var timer: Timer?
     
+    private static let refreshKey = "sensorRefreshRate"
+    var refreshRate: RefreshRate = UserDefaults.standard.string(forKey: refreshKey)
+        .flatMap(RefreshRate.init(rawValue:)) ?? .automatic {
+        didSet {
+            UserDefaults.standard.set(refreshRate.rawValue, forKey: Self.refreshKey)
+            restartCadence()
+        }
+    }
+    var audioActive = false {
+        didSet {
+            isFirstUpdate = true
+            restartCadence()
+        }
+    }
+    @ObservationIgnored private var activity = Activity()
+    @ObservationIgnored private var currentHz = 0
+    @ObservationIgnored private var history: [(time: TimeInterval, angle: Double)] = []
+    @ObservationIgnored private var lastStep = Double.zero
+    @ObservationIgnored private var lastStepTime: TimeInterval = 0
+    @ObservationIgnored private var reversing = false
+
+    // Include sleep in gap detection, without relying on wall clock adjustments.
+    private let origin = ContinuousClock.now
+    private func timestamp() -> TimeInterval {
+        let duration = origin.duration(to: .now).components
+        return Double(duration.seconds) + Double(duration.attoseconds) * 1e-18
+    }
+
     // MARK: Velocity Calculation State
     
     @ObservationIgnored private var hidReport = [UInt8](repeating: 0, count: 8)
@@ -104,7 +172,22 @@ final class LidAngleSensor {
         guard isAvailable, timer == nil, let device = hidDevice else { return }
         guard IOHIDDeviceOpen(device, Self.noOptions) == kIOReturnSuccess else { return }
         isDeviceOpen = true
-        timer = .scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        isFirstUpdate = true
+        restartCadence()
+    }
+
+    private func restartCadence() {
+        activity = Activity()
+        schedule(active: true)
+    }
+
+    private func schedule(active: Bool) {
+        guard isDeviceOpen else { return }
+        let hz = refreshRate.hertz(audio: audioActive, active: active)
+        guard timer == nil || currentHz != hz else { return }
+        currentHz = hz
+        timer?.invalidate()
+        timer = .scheduledTimer(withTimeInterval: 1.0 / Double(hz), repeats: true) { [weak self] _ in
             // The timer is scheduled on the main run loop, so this callback fires
             // on the main thread — safe to assume main-actor isolation.
             MainActor.assumeIsolated { self?.poll() }
@@ -140,17 +223,30 @@ final class LidAngleSensor {
         let rawValue = UInt16(hidReport[2]) << 8 | UInt16(hidReport[1])
         let rawAngle = Double(rawValue)
         
-        updateVelocity(from: rawAngle)
+        let now = timestamp()
+        let dt = now - lastUpdateTime
+        // Allow a lost 2 Hz sample without discarding the next movement.
+        if dt <= 0 || dt >= max(1, 3 / Double(currentHz)) {
+            isFirstUpdate = true
+            activity = Activity()
+        }
+        if refreshRate == .automatic && !audioActive {
+            schedule(active: activity.update(rawAngle, previous: angle, at: now))
+        }
+        updateVelocity(from: rawAngle, at: now)
         angle = rawAngle
         tick &+= 1
     }
     
     // MARK: Velocity Calculation
     
-    private func updateVelocity(from rawAngle: Double) {
-        let now = CACurrentMediaTime()
-        
+    private func updateVelocity(from rawAngle: Double, at now: TimeInterval) {
         guard !isFirstUpdate else {
+            velocity = 0
+            smoothedVelocity = 0
+            lastStep = 0
+            reversing = false
+            history = [(now, rawAngle)]
             lastAngle = rawAngle
             smoothedAngle = rawAngle
             lastUpdateTime = now
@@ -159,12 +255,14 @@ final class LidAngleSensor {
             return
         }
         
-        let dt = now - lastUpdateTime
-        guard dt > 0, dt < 1.0 else {
+        if !audioActive {
+            velocity = displaySpeed(rawAngle, at: now)
             lastUpdateTime = now
             return
         }
-        
+
+        // Preserve the original fixed-rate audio filter.
+        let dt = now - lastUpdateTime
         smoothedAngle =
         Self.angleSmoothingFactor * rawAngle
         + (1 - Self.angleSmoothingFactor) * smoothedAngle
@@ -195,5 +293,50 @@ final class LidAngleSensor {
         lastUpdateTime = now
         velocity = smoothedVelocity
     }
-    
+
+    private func displaySpeed(_ rawAngle: Double, at now: TimeInterval) -> Double {
+        // Averaging over 0.5 s avoids turning every integer
+        // step into a spike. Interpolate at the window edge for uneven ticks.
+        let cutoff = now - 0.5
+        while history.count > 1 && history[1].time <= cutoff {
+            history.removeFirst()
+        }
+        let first = history[0]
+        history.append((now, rawAngle))
+        let next = history[1]
+        let start = max(cutoff, first.time)
+        let part = (start - first.time) / (next.time - first.time)
+        let reference = first.angle + part * (next.angle - first.angle)
+        // Commit a turn only after moving more than one degree from the
+        // extreme. Repeated one-degree corrections add no extra travel.
+        var turn = reference, extreme = reference, travel = 0.0
+        var low = reference, high = reference
+        for sample in history.dropFirst() {
+            low = min(low, sample.angle)
+            high = max(high, sample.angle)
+            let delta = sample.angle - extreme
+            if (extreme - turn) * delta < 0 {
+                guard abs(delta) > 1 else { continue }
+                travel += abs(extreme - turn)
+                turn = extreme
+            }
+            extreme = sample.angle
+        }
+        travel += abs(rawAngle - turn)
+        let net = abs(rawAngle - reference)
+        let distance = high - low > 2 && travel > net + 2 ? travel : net
+        let speed = distance / (now - start)
+        // A rapid one-degree round trip can be quantization chatter.
+        // Only suppress the speed indication. Always publish the raw angle.
+        let step = rawAngle - lastAngle
+        if step != 0 {
+            reversing = abs(step) == 1 && step == -lastStep && now - lastStepTime <= 0.6
+            lastStep = step
+            lastStepTime = now
+        }
+        lastAngle = rawAngle
+        // A small correction must not erase a larger movement in the window.
+        let chatter = reversing && high - rawAngle <= 1 && rawAngle - low <= 1
+        return chatter || speed < 0.01 ? 0 : speed
+    }
 }

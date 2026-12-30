@@ -42,5 +42,8 @@ struct LidAngleSensorApp: App {
                     .monospacedDigit()
             }
         }
+        .onChange(of: audioController.isPlaying) {
+            sensor.audioActive = audioController.isPlaying
+        }
     }
 }
